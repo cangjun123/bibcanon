@@ -8,6 +8,7 @@ from bibcanon.adapters.doi_negotiator import fetch_doi_negotiated_bibtex
 from bibcanon.adapters.openreview import fetch_openreview_or_neurips_bibtex
 from bibcanon.adapters.pmlr import fetch_pmlr_bibtex
 from bibcanon.core.formatter import format_bibtex_entry, sanitize_publisher_fields
+from bibcanon.core.venue_dict import CANONICAL_FULL_VENUE_NAMES
 from bibcanon.models import AppConfig, CandidateRecord
 from bibcanon.providers.arxiv import fetch_arxiv_official_bibtex
 from bibcanon.providers.base import RateLimitedHttpClient, UpstreamNetworkError
@@ -24,14 +25,20 @@ def _synthesize_fallback_fields(cand: CandidateRecord) -> tuple[str, str, dict[s
     )
     fields: dict[str, str] = {}
     if cand.matched_authors:
-        fields["author"] = " and ".join(cand.matched_authors)
+        fields["author"] = " and ".join(a.replace("\u2010", "-") for a in cand.matched_authors)
     if cand.matched_title:
-        fields["title"] = cand.matched_title
+        fields["title"] = cand.matched_title.replace("\u2010", "-")
     if cand.matched_venue and cand.venue_tier != "PREPRINT":
+        v_text = cand.matched_venue.strip()
+        # OpenAlex sometimes stores journal/conference display names in sentence-lowercase
+        if cand.canonical_venue_id in CANONICAL_FULL_VENUE_NAMES:
+            words_after_first = [w for w in v_text.split()[1:] if w.isalpha() and len(w) > 3]
+            if words_after_first and all(w.islower() for w in words_after_first):
+                v_text = CANONICAL_FULL_VENUE_NAMES[cand.canonical_venue_id]
         if etype == "article":
-            fields["journal"] = cand.matched_venue
+            fields["journal"] = v_text
         else:
-            fields["booktitle"] = cand.matched_venue
+            fields["booktitle"] = v_text
     if cand.matched_year:
         fields["year"] = str(cand.matched_year)
 

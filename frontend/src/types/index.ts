@@ -73,6 +73,7 @@ export interface EntryAuditResult {
   selected_candidate_idx: number | null;
   candidates: CandidateRecord[];
   decision: DecisionType;
+  is_core_complete?: boolean;
   custom_bibtex: string | null;
   search_links: Record<string, string>;
 }

@@ -41,7 +41,11 @@ WORKSHOP_KEYWORDS_RE = re.compile(
 )
 
 PREPRINT_KEYWORDS_RE = re.compile(
-    r"\b(?:arxiv|corr|biorxiv|medrxiv|ssrn|techrxiv|preprint|tech\.?\s*rep(?:ort)?|unpublished|hal-\d+)\b",
+    r"\b(?:"
+    r"arxiv|psyarxiv|chemrxiv|eartharxiv|socarxiv|engrxiv|edarxiv|biorxiv|medrxiv|techrxiv|vixra|"
+    r"corr|ssrn|zenodo|figshare|research\s+square|osf\s+preprints?|authorea|"
+    r"preprints?|tech\.?\s*rep(?:ort)?|unpublished|hal-\d+"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -235,6 +239,24 @@ VENUE_ENTRIES: tuple[VenueEntry, ...] = (
         patterns=_compile_patterns(
             r"\baccv\b",
             r"asian\s+conference\s+on\s+computer\s+vision",
+        ),
+    ),
+    VenueEntry(
+        canonical_id="ACPR",
+        compact_abbr="ACPR",
+        tier="MAIN_CONF",
+        patterns=_compile_patterns(
+            r"\bacpr\b",
+            r"asian\s+conference\s+on\s+pattern\s+recognition",
+        ),
+    ),
+    VenueEntry(
+        canonical_id="ICNN",
+        compact_abbr="ICNN",
+        tier="MAIN_CONF",
+        patterns=_compile_patterns(
+            r"\bicnn\b",
+            r"international\s+conference\s+on\s+neural\s+networks",
         ),
     ),
     VenueEntry(
@@ -685,6 +707,24 @@ VENUE_ENTRIES: tuple[VenueEntry, ...] = (
 )
 
 VENUE_BY_ID: dict[str, VenueEntry] = {v.canonical_id: v for v in VENUE_ENTRIES}
+
+# Properly capitalized canonical venue names for fallback metadata synthesis when OpenAlex lowercases titles.
+CANONICAL_FULL_VENUE_NAMES: dict[str, str] = {
+    "TMLR": "Transactions on Machine Learning Research",
+    "JMLR": "Journal of Machine Learning Research",
+    "ICLR": "International Conference on Learning Representations",
+    "NeurIPS": "Advances in Neural Information Processing Systems",
+    "ICML": "International Conference on Machine Learning",
+    "CVPR": "Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)",
+    "ICCV": "Proceedings of the IEEE/CVF International Conference on Computer Vision (ICCV)",
+    "WACV": "Proceedings of the IEEE/CVF Winter Conference on Applications of Computer Vision (WACV)",
+    "ECCV": "European Conference on Computer Vision (ECCV)",
+    "AAAI": "Proceedings of the AAAI Conference on Artificial Intelligence",
+    "IJCAI": "Proceedings of the International Joint Conference on Artificial Intelligence",
+    "TPAMI": "IEEE Transactions on Pattern Analysis and Machine Intelligence",
+    "IJCV": "International Journal of Computer Vision",
+    "TOG": "ACM Transactions on Graphics",
+}
 
 
 # Proper nouns & domain terms whose capitalization must be preserved in BibTeX titles.

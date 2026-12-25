@@ -99,18 +99,24 @@ async def fetch_doi_negotiated_bibtex(
                 cleaned["booktitle"] = container
 
     # Defect Fix 2: Missing pages / articleno completion from Crossref JSON or DBLP
+    cr_page = str(cand.crossref_extra.get("page") or "").strip()
+    cr_artno = str(cand.crossref_extra.get("article-number") or "").strip()
+    dblp_pages = str(cand.crossref_extra.get("pages") or "").strip()
     if "pages" not in cleaned and "articleno" not in cleaned:
-        cr_page = str(cand.crossref_extra.get("page") or "").strip()
-        cr_artno = str(cand.crossref_extra.get("article-number") or "").strip()
-        dblp_pages = str(cand.crossref_extra.get("pages") or "").strip()
         if cr_page:
             cleaned["pages"] = cr_page
         elif cr_artno:
             cleaned["articleno"] = cr_artno
         elif dblp_pages:
             cleaned["pages"] = dblp_pages
+    elif "articleno" not in cleaned and cr_artno:
+        # ACM/IEEE articles often report pages="1-12" alongside article-number="82"
+        cleaned["articleno"] = cr_artno
 
-    # Defect Fix 3: HTML entity decoding & dx.doi.org URL normalization
+    # Defect Fix 3: HTML entity decoding, Crossref duplicate collection removal & URL cleanup
+    if "collection" in cleaned and "series" in cleaned:
+        del cleaned["collection"]
+
     for k, val in list(cleaned.items()):
         if k in {"url", "doi"}:
             unq = unquote(html.unescape(val)).strip()
@@ -130,8 +136,15 @@ async def fetch_doi_negotiated_bibtex(
                 )
             cleaned[k] = unq
         else:
-            # Decode HTML entities like &amp; -> & (formatter will safely escape bare & -> \&)
-            cleaned[k] = html.unescape(val)
+            # Decode HTML entities like &amp; -> & and normalize Unicode hyphens (\u2010)
+            decoded_val = html.unescape(val).replace("\u2010", "-")
+            if k == "booktitle":
+                decoded_val = re.sub(
+                    r"\bConference\s+Conference\s+Papers\b",
+                    "Conference Papers",
+                    decoded_val,
+                )
+            cleaned[k] = decoded_val
 
     cleaned.setdefault("doi", clean_doi)
     return label_doi_origin(clean_doi), etype, cleaned

@@ -20,7 +20,7 @@ from bibcanon.core.venue_dict import (
     match_venue_entry,
 )
 from bibcanon.models import CandidateRecord, VenueTier
-from bibcanon.providers.base import RateLimitedHttpClient
+from bibcanon.providers.base import RateLimitedHttpClient, UpstreamNetworkError
 
 _DBLP_BIB_AUTHOR_NUM_RE = re.compile(r"\s+\d{4}(?=\s+and\b|\s*$)", re.IGNORECASE)
 
@@ -167,12 +167,12 @@ async def search_dblp(
         params={"q": clean_t, "h": max_hits, "format": "json"},
     )
     if resp.status_code != 200:
-        return []
+        raise UpstreamNetworkError(f"DBLP search returned non-200 HTTP {resp.status_code}")
 
     try:
         data = resp.json()
-    except Exception:
-        return []
+    except Exception as exc:
+        raise UpstreamNetworkError("DBLP search returned non-JSON payload") from exc
 
     hits_node = data.get("result", {}).get("hits", {}).get("hit", [])
     if isinstance(hits_node, dict):

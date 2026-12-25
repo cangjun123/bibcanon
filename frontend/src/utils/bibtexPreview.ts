@@ -154,7 +154,7 @@ export function protectTitleCaseClient(title: string): string {
     const seg = plain;
     plain = "";
     out += seg.replace(
-      /[A-Za-z0-9]+(?:[-+/][A-Za-z0-9]+)*\+*/g,
+      /[\p{L}\p{N}]+(?:[-+/][\p{L}\p{N}]+)*\+*/gu,
       (m, offset: number) => {
         if (leftBraced && offset === 0) return m;
         if (rightBraced && offset + m.length === seg.length) return m;
@@ -166,8 +166,7 @@ export function protectTitleCaseClient(title: string): string {
   for (let i = 0; i < title.length; i++) {
     const ch = title[i];
     if (ch === "\\" && i + 1 < title.length) {
-      flushPlain(prevWasClosingBrace, false);
-      prevWasClosingBrace = false;
+      flushPlain(prevWasClosingBrace, true);
       let end = i + 1;
       if (/[A-Za-z]/.test(title[end])) {
         while (end < title.length && /[A-Za-z]/.test(title[end])) end++;
@@ -175,6 +174,7 @@ export function protectTitleCaseClient(title: string): string {
         end++;
       }
       out += title.slice(i, end);
+      prevWasClosingBrace = true;
       i = end - 1;
       continue;
     }

@@ -404,6 +404,17 @@ export const DiffWorkbench: React.FC<DiffWorkbenchProps> = ({
 
         {/* Concise Callout Alerts (Only rendered when meaningful) */}
         <div className="mt-3 space-y-1.5 empty:hidden">
+          {entry.is_core_complete &&
+            currentDecision === "keep_original" &&
+            entry.warnings.length === 0 && (
+              <div className="flex items-center gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900">
+                <Check className="h-4 w-4 shrink-0 text-emerald-600" />
+                <span>
+                  核心元数据（标题、作者、场馆、年份、页码）已核验无误且格式完备，默认原样保留；如需补充 DOI / URL 等出版方字段可点击右上角「采纳新版本」。
+                </span>
+              </div>
+            )}
+
           {entry.status === "PREPRINT_UPGRADE" && activeCand && (
             <div className="flex items-center gap-2 rounded-lg border border-indigo-100 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900">
               <ArrowUpRight className="h-4 w-4 shrink-0 text-indigo-600" />

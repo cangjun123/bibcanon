@@ -204,6 +204,19 @@ export const App: React.FC = () => {
     };
   }, [loadBootstrap]);
 
+  const isEntryAlreadyCleanForMode = useCallback(
+    (entry: EntryAuditResult): boolean => {
+      if (isEntryAlreadyIdentical(entry, styleMode, protectTitleCase)) {
+        return true;
+      }
+      if (styleMode === "canonical" && entry.is_core_complete) {
+        return true;
+      }
+      return false;
+    },
+    [styleMode, protectTitleCase]
+  );
+
   const matchesFilterTab = useCallback(
     (entry: EntryAuditResult, tab: FilterTab): boolean => {
       const hasDup = entry.warnings.some((w) => w.code === "DUPLICATE_IN_BIB");
@@ -218,22 +231,24 @@ export const App: React.FC = () => {
             hasDup
           );
         case "upgrade":
-          return entry.status === "PREPRINT_UPGRADE";
+          return entry.status === "PREPRINT_UPGRADE" && !hasDup;
         case "updatable":
           return (
             (entry.status === "VERIFIED_CANONICAL" ||
               entry.status === "VERIFIED_PREPRINT_ONLY") &&
-            !isEntryAlreadyIdentical(entry, styleMode, protectTitleCase)
+            !hasDup &&
+            !isEntryAlreadyCleanForMode(entry)
           );
         case "identical":
           return (
             (entry.status === "VERIFIED_CANONICAL" ||
               entry.status === "VERIFIED_PREPRINT_ONLY") &&
-            isEntryAlreadyIdentical(entry, styleMode, protectTitleCase)
+            !hasDup &&
+            isEntryAlreadyCleanForMode(entry)
           );
       }
     },
-    [styleMode, protectTitleCase]
+    [isEntryAlreadyCleanForMode]
   );
 
   const filterCounts = useMemo<Record<FilterTab, number>>(() => {
@@ -350,7 +365,7 @@ export const App: React.FC = () => {
         e.confidence >= 88 &&
         !hasSeriousWarn &&
         e.candidates.length > 0 &&
-        !isEntryAlreadyIdentical(e, styleMode, protectTitleCase);
+        !isEntryAlreadyCleanForMode(e);
 
       if (isHighConf) {
         nextDecisions[e.cite_key] = {

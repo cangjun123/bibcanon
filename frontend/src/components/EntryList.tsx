@@ -24,8 +24,8 @@ const FILTER_TABS: Array<{ id: FilterTab; label: string; dotClass?: string }> = 
   { id: "all", label: "全部" },
   { id: "attention", label: "需关注", dotClass: "bg-rose-500" },
   { id: "upgrade", label: "可转正", dotClass: "bg-indigo-500" },
-  { id: "updatable", label: "可规范", dotClass: "bg-emerald-500" },
-  { id: "identical", label: "已一致" },
+  { id: "updatable", label: "建议规范", dotClass: "bg-emerald-500" },
+  { id: "identical", label: "已完备" },
 ];
 
 function getStatusVisual(
@@ -79,7 +79,11 @@ function getStatusVisual(
     case "VERIFIED_PREPRINT_ONLY":
       return {
         dotClass: hasDup ? "bg-amber-500" : "bg-sky-500",
-        summary: hasDup ? "重复引用 · arXiv 预印本" : "arXiv 预印本",
+        summary: hasDup
+          ? "重复引用 · arXiv 预印本"
+          : entry.is_core_complete
+          ? "arXiv 预印本 · 已完备"
+          : "arXiv 预印本",
         textClass: hasDup ? "text-amber-700" : "text-slate-500",
       };
     case "VERIFIED_CANONICAL":
@@ -87,6 +91,8 @@ function getStatusVisual(
         dotClass: hasDup ? "bg-amber-500" : "bg-emerald-500",
         summary: hasDup
           ? `重复引用 · ${venueLabel}`
+          : entry.is_core_complete
+          ? `${venueLabel || "已核验"} · 已完备`
           : venueLabel || cand?.bibtex_origin || "已核验",
         textClass: hasDup ? "text-amber-700" : "text-slate-500",
       };

@@ -70,6 +70,7 @@ class BibCache:
     def build_query_key(features: ExtractedEntryFeatures, override_title: str | None = None) -> str:
         """Build deterministic cache key capturing entry identity & venue intent."""
         key_payload = {
+            "v": 2,
             "norm_title": (override_title or features.normalized_title).strip(),
             "surnames": features.author_surnames[:5],
             "has_et_al": features.has_et_al,

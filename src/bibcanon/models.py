@@ -101,6 +101,7 @@ class EntryAuditResult(BaseModel):
     selected_candidate_idx: int | None = None
     candidates: list[CandidateRecord] = Field(default_factory=list)
     decision: DecisionType = "keep_original"
+    is_core_complete: bool = False
     custom_bibtex: str | None = None
     search_links: dict[str, str] = Field(default_factory=dict)
 

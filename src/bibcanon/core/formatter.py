@@ -75,7 +75,7 @@ _RAW_LINK_FIELDS: frozenset[str] = frozenset({"url", "doi", "pdf", "eprint"})
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _PAGE_DASH_RE = re.compile(r"(?<=[0-9A-Za-z])\s*(?:--|[-–—−])\s*(?=[0-9A-Za-z])")
 _ENTRY_KEY_HEADER_RE = re.compile(r"^(\s*@\s*[A-Za-z0-9_\-]+\s*[{(]\s*)([^,\s})]+)(\s*,)", re.DOTALL)
-_WORD_OR_COMPOUND_RE = re.compile(r"[A-Za-z0-9]+(?:[-+/][A-Za-z0-9]+)*\+*")
+_WORD_OR_COMPOUND_RE = re.compile(r"[^\W_]+(?:[-+/][^\W_]+)*\+*")
 _UNET_STYLE_RE = re.compile(r"^[A-Z]-Net(?:s)?$")
 
 
@@ -253,9 +253,9 @@ def apply_title_case_protection(title: str) -> str:
     while i < n:
         ch = title[i]
         if ch == "\\" and i + 1 < n:
-            # LaTeX command/escape: flush plain buffer and keep command sequence intact
-            flush_plain(prev_was_closing_brace, False)
-            prev_was_closing_brace = False
+            # LaTeX command/escape: flush plain buffer (marking right_braced=True so mid-word
+            # accents like B\'ezierSketch never split or wrap {ezierSketch} right after \')
+            flush_plain(prev_was_closing_brace, True)
             cmd_start = i
             i += 1
             if title[i].isalpha():
@@ -264,6 +264,7 @@ def apply_title_case_protection(title: str) -> str:
             else:
                 i += 1
             result.append(title[cmd_start:i])
+            prev_was_closing_brace = True
             continue
 
         if ch == "$" and brace_depth == 0:

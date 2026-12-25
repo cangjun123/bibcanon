@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import quote
 
@@ -11,6 +12,7 @@ from bibcanon.core.normalizer import (
     extract_doi_from_text,
 )
 from bibcanon.core.venue_dict import (
+    VENUE_BY_ID,
     get_canonical_venue_id,
     is_preprint_venue,
     is_workshop_venue,
@@ -18,6 +20,18 @@ from bibcanon.core.venue_dict import (
 )
 from bibcanon.models import CandidateRecord, VenueTier
 from bibcanon.providers.base import RateLimitedHttpClient
+
+_BOOK_SERIES_CONTAINER_RE = re.compile(
+    r"^(?:"
+    r"lecture\s+notes\s+in\b|"
+    r"communications\s+in\s+computer\s+and\s+information\s+science\b|"
+    r"advances\s+in\s+intelligent\s+systems\s+and\s+computing\b|"
+    r"studies\s+in\s+computational\s+intelligence\b|"
+    r"ifip\s+advances\s+in\s+information\b|"
+    r"smart\s+innovation,\s*systems\s+and\s+technologies\b"
+    r")",
+    re.IGNORECASE,
+)
 
 
 def _extract_crossref_year(item: dict[str, Any]) -> int | None:
@@ -32,6 +46,45 @@ def _extract_crossref_year(item: dict[str, Any]) -> int | None:
     return None
 
 
+def _select_crossref_venue(
+    containers: Any,
+    event: Any,
+    cr_type: str,
+) -> tuple[str, str | None]:
+    """Select the most specific conference/journal title from Crossref container-title list.
+
+    For Springer LNCS / CCIS chapters, Crossref puts the generic book series first
+    (e.g. ['Lecture Notes in Computer Science', 'Computer Vision – ECCV 2020']).
+    """
+    clean_containers = (
+        [str(c).strip() for c in containers if str(c).strip()]
+        if isinstance(containers, list)
+        else []
+    )
+    event_name = str(event.get("name", "")).strip() if isinstance(event, dict) else ""
+
+    series_titles = [c for c in clean_containers if _BOOK_SERIES_CONTAINER_RE.search(c)]
+    specific_titles = [c for c in clean_containers if not _BOOK_SERIES_CONTAINER_RE.search(c)]
+    series_name = series_titles[0] if series_titles else None
+
+    low_type = cr_type.lower()
+    if specific_titles:
+        if low_type in {"book-chapter", "proceedings-article"}:
+            for candidate_t in specific_titles:
+                if is_workshop_venue(candidate_t):
+                    return candidate_t, series_name
+                mv = match_venue_entry(candidate_t)
+                if mv and mv.tier != "JOURNAL":
+                    return candidate_t, series_name
+        return specific_titles[0], series_name
+
+    if event_name:
+        return event_name, series_name
+    if clean_containers:
+        return clean_containers[0], None
+    return "", None
+
+
 def _classify_crossref_tier(cr_type: str, venue: str, doi: str | None) -> VenueTier:
     low_type = cr_type.lower()
     if low_type == "posted-content" or is_preprint_venue(venue):
@@ -40,13 +93,16 @@ def _classify_crossref_tier(cr_type: str, venue: str, doi: str | None) -> VenueT
         return "PREPRINT"
     if is_workshop_venue(venue):
         return "WORKSHOP"
+    if low_type in {"proceedings-article", "book-chapter"}:
+        matched_conf = match_venue_entry(venue)
+        if matched_conf and matched_conf.tier != "JOURNAL":
+            return matched_conf.tier
+        return "MAIN_CONF"
     matched = match_venue_entry(venue)
     if matched:
         return matched.tier
     if low_type == "journal-article":
         return "JOURNAL"
-    if low_type in {"proceedings-article", "book-chapter"}:
-        return "MAIN_CONF"
     return "MAIN_CONF" if doi else "PREPRINT"
 
 
@@ -68,19 +124,26 @@ def parse_crossref_item(item: dict[str, Any]) -> CandidateRecord | None:
         if full:
             authors.append(full)
 
-    containers = item.get("container-title") or []
-    venue = str(containers[0]).strip() if isinstance(containers, list) and containers else ""
-    if not venue and isinstance(item.get("event"), dict):
-        venue = str(item["event"].get("name", "")).strip()
+    cr_type = str(item.get("type", "")).strip()
+    venue, series_name = _select_crossref_venue(
+        item.get("container-title"), item.get("event"), cr_type
+    )
 
     year = _extract_crossref_year(item)
     raw_doi = str(item.get("DOI", "")).strip()
     doi = extract_doi_from_text(raw_doi)
     arxiv_id = extract_arxiv_id_from_text(raw_doi)
 
-    cr_type = str(item.get("type", "")).strip()
     tier = _classify_crossref_tier(cr_type, venue, doi)
     canonical_vid = get_canonical_venue_id(venue) if tier != "PREPRINT" else None
+    if (
+        tier in {"MAIN_CONF", "WORKSHOP"}
+        and canonical_vid
+        and canonical_vid in VENUE_BY_ID
+        and VENUE_BY_ID[canonical_vid].tier == "JOURNAL"
+    ):
+        # Avoid mapping a Springer LNCS book volume titled "Pattern Recognition" to Elsevier's PR journal
+        canonical_vid = None
 
     ee_urls: list[str] = []
     if item.get("URL"):
@@ -105,6 +168,8 @@ def parse_crossref_item(item: dict[str, Any]) -> CandidateRecord | None:
             extra[k] = str(item[k]).strip()
     if venue:
         extra["container-title"] = venue
+    if series_name:
+        extra["series"] = series_name
     if isinstance(item.get("ISBN"), list) and item["ISBN"]:
         extra["isbn"] = str(item["ISBN"][0]).strip()
     if isinstance(item.get("ISSN"), list) and item["ISSN"]:

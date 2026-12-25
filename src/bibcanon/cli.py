@@ -336,6 +336,7 @@ def fix_cmd(
             and r.confidence >= min_confidence
             and not has_serious_warning
             and bool(r.candidates)
+            and (mode == "compact" or not r.is_core_complete)
         )
         if eligible:
             decisions[r.cite_key] = DecisionPayload(

@@ -40,15 +40,60 @@ class ElectionOutcome:
     decision: DecisionType = "keep_original"
 
 
+_PREPRINT_REPOSITORY_DOI_PREFIXES: tuple[str, ...] = (
+    "10.31234/osf.io/",
+    "10.17605/osf.io/",
+    "10.1101/",
+    "10.21203/rs.",
+    "10.26434/chemrxiv",
+    "10.2139/ssrn.",
+    "10.36227/techrxiv.",
+    "10.5281/zenodo.",
+    "10.6084/m9.figshare.",
+)
+
+# Conferences / open journals that do not register Crossref DOIs (relying on DBLP / OpenReview).
+_NON_CROSSREF_VENUES: frozenset[str] = frozenset(
+    {
+        "ICLR",
+        "ICML",
+        "AISTATS",
+        "CoRL",
+        "COLT",
+        "UAI",
+        "RSS",
+        "BMVC",
+        "TMLR",
+        "COLM",
+        "IJCAI",
+        "ECAI",
+        "ACML",
+    }
+)
+
+
 def refine_candidate_tier(cand: CandidateRecord) -> CandidateRecord:
     """Enforce strict PREPRINT and WORKSHOP tiering rules per SPEC.md Section 4.4."""
     venue = (cand.matched_venue or "").strip()
-    if cand.doi and cand.doi.lower().startswith("10.48550/arxiv."):
-        cand.doi = None
-        cand.venue_tier = "PREPRINT"
-        cand.canonical_venue_id = None
-        cand.entry_type = "misc"
-        return cand
+    if cand.doi:
+        low_doi = cand.doi.lower()
+        if low_doi.startswith("10.48550/arxiv."):
+            cand.doi = None
+            cand.venue_tier = "PREPRINT"
+            cand.canonical_venue_id = None
+            cand.entry_type = "misc"
+            return cand
+        if any(low_doi.startswith(pref) for pref in _PREPRINT_REPOSITORY_DOI_PREFIXES):
+            cand.venue_tier = "PREPRINT"
+            cand.canonical_venue_id = None
+            cand.entry_type = "misc"
+            return cand
+
+    cr_type = str(cand.crossref_extra.get("type", "")).lower()
+    is_conf_record = (
+        cr_type in {"proceedings-article", "book-chapter"}
+        or cand.dblp_type == "Conference and Workshop Papers"
+    )
 
     if venue:
         if venue.lower() == "corr" or is_preprint_venue(venue):
@@ -63,11 +108,17 @@ def refine_candidate_tier(cand: CandidateRecord) -> CandidateRecord:
             return cand
         matched = match_venue_entry(venue)
         if matched and cand.venue_tier != "PREPRINT":
-            cand.venue_tier = matched.tier
-            cand.canonical_venue_id = matched.canonical_id
-            cand.entry_type = "article" if matched.tier == "JOURNAL" else "inproceedings"
+            if is_conf_record and matched.tier == "JOURNAL":
+                # Do not misclassify a Springer LNCS volume titled "Pattern Recognition" as PR journal
+                cand.venue_tier = "MAIN_CONF"
+                cand.canonical_venue_id = None
+                cand.entry_type = "inproceedings"
+            else:
+                cand.venue_tier = matched.tier
+                cand.canonical_venue_id = matched.canonical_id
+                cand.entry_type = "article" if matched.tier == "JOURNAL" else "inproceedings"
 
-    if str(cand.crossref_extra.get("type", "")).lower() == "posted-content":
+    if cr_type == "posted-content":
         cand.venue_tier = "PREPRINT"
         cand.canonical_venue_id = None
         cand.entry_type = "misc"
@@ -344,6 +395,7 @@ def elect_and_classify(
     doi_lookup_cand: CandidateRecord | None = None,
     arxiv_is_invalid: bool = False,
     all_sources_failed: bool = False,
+    succeeded_sources: set[str] | None = None,
 ) -> ElectionOutcome:
     """Score candidates, enforce hard anti-hallucination guardrails, and run two-branch election."""
     if all_sources_failed and not raw_candidates and doi_lookup_cand is None:
@@ -471,6 +523,7 @@ def elect_and_classify(
     # --- Two-Branch Candidate Election (SPEC.md Section 4.4) ---
     ordered: list[CandidateRecord] = []
     status: VerificationStatus
+    force_keep_original = False
 
     if not orig.is_preprint and orig.raw_venue:
         # Branch 1: Original entry specifies a formal publication venue
@@ -479,16 +532,42 @@ def elect_and_classify(
         # Hard Guardrail Rule B: False Published Venue (only preprints exist)
         if not formal_cands:
             ordered = sorted(valid_cands, key=lambda c: c.score, reverse=True)
-            warnings.append(
-                AuditWarning(
-                    code=WarningCode.FALSE_PUBLISHED_VENUE,
-                    severity="error",
-                    message=(
-                        f"原条目声称发表于正式场馆 ({orig.raw_venue})，但全网仅查到预印本记录，未查到正式录用记录"
-                    ),
+            top_pre = ordered[0]
+            # Avoid false accusations on historical non-DOI venues (e.g., pre-2020 ICLR)
+            # when DBLP/S2 could not be reached from the current host (e.g., cloud IP block)
+            # and arXiv/OpenAlex confirms the exact paper, authors, and publication timeline.
+            unindexed_non_doi_venue = (
+                succeeded_sources is not None
+                and "dblp" not in succeeded_sources
+                and "s2" not in succeeded_sources
+                and orig.canonical_venue_id in _NON_CROSSREF_VENUES
+                and (
+                    "openalex" not in succeeded_sources
+                    or (orig.year is not None and orig.year <= 2019)
+                )
+                and top_pre.score >= 88.0
+                and top_pre.score_breakdown.get("title_score", 0.0) >= 92.0
+                and top_pre.score_breakdown.get("author_score", 0.0) >= 85.0
+                and (
+                    orig.year is None
+                    or top_pre.matched_year is None
+                    or -1 <= (orig.year - top_pre.matched_year) <= 2
                 )
             )
-            status = VerificationStatus.METADATA_MISMATCH
+            if unindexed_non_doi_venue:
+                status = VerificationStatus.VERIFIED_CANONICAL
+                force_keep_original = True
+            else:
+                warnings.append(
+                    AuditWarning(
+                        code=WarningCode.FALSE_PUBLISHED_VENUE,
+                        severity="error",
+                        message=(
+                            f"原条目声称发表于正式场馆 ({orig.raw_venue})，但全网仅查到预印本记录，未查到正式录用记录"
+                        ),
+                    )
+                )
+                status = VerificationStatus.METADATA_MISMATCH
         else:
             if orig.canonical_venue_id:
                 venue_matches = [
@@ -496,6 +575,17 @@ def elect_and_classify(
                     for c in formal_cands
                     if c.canonical_venue_id == orig.canonical_venue_id
                 ]
+                if not venue_matches:
+                    # Handle Springer LNCS generic volume titles (e.g. "Pattern Recognition" for ACPR)
+                    venue_matches = [
+                        c
+                        for c in formal_cands
+                        if c.canonical_venue_id is None
+                        and c.venue_tier in {"MAIN_CONF", "WORKSHOP"}
+                        and _fuzzy_unlisted_venue_match(
+                            orig.raw_venue, c.matched_venue, orig.doi, c.doi
+                        )
+                    ]
             else:
                 venue_matches = [
                     c
@@ -573,7 +663,12 @@ def elect_and_classify(
                 else VerificationStatus.VERIFIED_CANONICAL
             )
         else:
-            status = VerificationStatus.VERIFIED_PREPRINT_ONLY
+            if orig.entry_type == "techreport" and not orig.arxiv_id:
+                # University/institutional @techreport with no formal journal upgrade: verify as canonical and keep intact
+                status = VerificationStatus.VERIFIED_CANONICAL
+                force_keep_original = True
+            else:
+                status = VerificationStatus.VERIFIED_PREPRINT_ONLY
 
     winner = ordered[0]
 
@@ -635,11 +730,18 @@ def elect_and_classify(
         status = VerificationStatus.METADATA_MISMATCH
 
     year_diff_threshold = 1 if winner.venue_tier in {"MAIN_CONF", "WORKSHOP"} else 2
+    year_mentioned_in_venue = (
+        winner.matched_year is not None
+        and orig.raw_venue is not None
+        and str(winner.matched_year) in orig.raw_venue
+    )
     if (
         not orig.is_preprint
+        and not force_keep_original
         and orig.year is not None
         and winner.matched_year is not None
         and abs(winner.matched_year - orig.year) >= year_diff_threshold
+        and not (abs(winner.matched_year - orig.year) == 1 and year_mentioned_in_venue)
     ):
         warnings.append(
             AuditWarning(
@@ -666,7 +768,8 @@ def elect_and_classify(
     top_five = ordered[:5]
     has_blocking_warning = any(w.severity in {"error", "warning"} for w in warnings)
     if (
-        status
+        not force_keep_original
+        and status
         in {
             VerificationStatus.VERIFIED_CANONICAL,
             VerificationStatus.PREPRINT_UPGRADE,

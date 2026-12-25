@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from collections.abc import Awaitable, Callable
 
 from bibcanon.adapters.router import (
@@ -12,11 +13,16 @@ from bibcanon.adapters.router import (
 )
 from bibcanon.core.bib_parser import parse_single_bibtex_block
 from bibcanon.core.dedup import mark_duplicate_entries
-from bibcanon.core.formatter import sanitize_publisher_fields
+from bibcanon.core.formatter import (
+    escape_latex_special_outside_math,
+    normalize_pages,
+    sanitize_publisher_fields,
+)
 from bibcanon.core.normalizer import (
     build_search_links,
     clean_display_title,
     extract_arxiv_id_from_text,
+    extract_author_surnames,
     extract_doi_from_text,
     extract_entry_features,
     extract_year,
@@ -50,6 +56,215 @@ from bibcanon.providers.semantic_scholar import search_semantic_scholar
 from bibcanon.storage.cache import BibCache
 
 ProgressCallback = Callable[[EntryAuditResult, int, int], Awaitable[None] | None]
+
+_ACM_ARTICLENO_PAGES_RE = re.compile(
+    r"^(\d+)\s*:\s*(\d+)\s*(?:--|[-–—−])\s*(?:\1\s*:\s*)?(\d+)$"
+)
+_RAW_LINK_KEYS = frozenset({"url", "doi", "pdf", "eprint"})
+
+
+def _pages_numbers_consistent(orig_pages: str, cand_pages: str) -> bool:
+    """Return True if original and candidate page strings denote the same pagination."""
+    o_nums = re.findall(r"\d+", orig_pages)
+    c_nums = re.findall(r"\d+", cand_pages)
+    if not o_nums or not c_nums:
+        return normalize_pages(orig_pages) == normalize_pages(cand_pages)
+    if o_nums == c_nums:
+        return True
+    # Old IEEE multi-volume format: orig "956--961" (with volume={2}) vs cand "956--961 Vol. 2"
+    if len(o_nums) >= 2 and len(c_nums) >= 2 and o_nums[:2] == c_nums[:2]:
+        return True
+    # ACM article:page format: orig "205:1--205:14" vs Crossref "1--14"
+    if (
+        len(o_nums) == 4
+        and len(c_nums) == 2
+        and o_nums[0] == o_nums[2]
+        and [o_nums[1], o_nums[3]] == c_nums
+    ):
+        return True
+    if (
+        len(o_nums) == 3
+        and len(c_nums) == 2
+        and [o_nums[1], o_nums[2]] == c_nums
+    ):
+        return True
+    return False
+
+
+def _preserve_non_regressive_original_fields(
+    parsed_entry: ParsedBibEntry,
+    candidates: list[CandidateRecord],
+    status: VerificationStatus,
+    config: AppConfig,
+) -> None:
+    """Ensure same-edition publisher candidates never drop pages/articleno/volume already in orig."""
+    if status != VerificationStatus.VERIFIED_CANONICAL or not candidates:
+        return
+    cand0 = candidates[0]
+    if cand0.venue_tier == "PREPRINT" or not cand0.raw_publisher_fields:
+        return
+
+    orig_f = {
+        k.lower(): str(v).strip()
+        for k, v in parsed_entry.fields.items()
+        if str(v).strip()
+    }
+    pub_f = dict(cand0.raw_publisher_fields)
+    pub_low = {k.lower(): k for k in pub_f}
+    mutated = False
+
+    # 1. Preserve original `pages` if upstream adapter (e.g. NeurIPS 2015-2019 / CVF 2020) omitted pages
+    if "pages" not in pub_low and "articleno" not in pub_low and orig_f.get("pages"):
+        pub_f["pages"] = normalize_pages(orig_f["pages"])
+        mutated = True
+    # 2. Preserve ACM article-number pagination (e.g. "86:1--86:11") when Crossref dropped article number ("1--11")
+    elif "pages" in pub_low and "articleno" not in pub_low and orig_f.get("pages"):
+        m_acm = _ACM_ARTICLENO_PAGES_RE.match(orig_f["pages"])
+        if m_acm:
+            p_key = pub_low["pages"]
+            c_nums = re.findall(r"\d+", pub_f[p_key])
+            if c_nums == [m_acm.group(2), m_acm.group(3)]:
+                pub_f[p_key] = normalize_pages(orig_f["pages"])
+                mutated = True
+
+    # 3. Preserve `volume` on conference/journal entries if upstream omitted it and didn't inline it in booktitle
+    if "volume" not in pub_low and orig_f.get("volume"):
+        vol_val = orig_f["volume"]
+        btitle = pub_f.get(pub_low.get("booktitle", ""), "")
+        if f" {vol_val}" not in btitle:
+            pub_f["volume"] = vol_val
+            mutated = True
+
+    if mutated:
+        cand0.raw_publisher_fields = pub_f
+        render_candidate_variants(cand0, cite_key=parsed_entry.cite_key, config=config)
+
+
+def _is_original_entry_core_complete(
+    parsed_entry: ParsedBibEntry,
+    features,
+    status: VerificationStatus,
+    confidence: float,
+    warnings: list[AuditWarning],
+    candidates: list[CandidateRecord],
+    base_decision: str,
+    config: AppConfig,
+) -> bool:
+    """Return True if a verified original entry already has complete, accurate, LaTeX-clean core metadata.
+
+    Entries passing all checks default to `keep_original` (shown as '已完备') so clean, hand-curated
+    bibliographies are not flooded with unnecessary modification suggestions, while keeping the full
+    publisher BibTeX available in `candidates[0]` for one-click adoption or compact-mode export.
+    """
+    if status not in {
+        VerificationStatus.VERIFIED_CANONICAL,
+        VerificationStatus.VERIFIED_PREPRINT_ONLY,
+    }:
+        return False
+    if confidence < 95.0 or not candidates:
+        return False
+    if any(w.severity in {"error", "warning"} for w in warnings):
+        return False
+
+    orig_f = {
+        k.lower(): str(v).strip()
+        for k, v in parsed_entry.fields.items()
+        if k.lower() not in {"id", "entrytype"} and str(v).strip()
+    }
+    blacklist = {f.strip().lower() for f in config.noise_field_blacklist}
+    if any(k in blacklist for k in orig_f):
+        return False
+
+    # LaTeX compilation safety & formatting hygiene
+    for k, v in orig_f.items():
+        if k not in _RAW_LINK_KEYS and escape_latex_special_outside_math(v) != v:
+            return False
+    if "pages" in orig_f and normalize_pages(orig_f["pages"]) != orig_f["pages"]:
+        return False
+
+    orig_title = orig_f.get("title", "")
+    if not orig_title or (orig_title.endswith(".") and not orig_title.endswith("...")):
+        return False
+    if len(features.normalized_title.split()) >= 3 and orig_title == orig_title.lower():
+        return False
+
+    if not orig_f.get("author") or features.has_et_al:
+        return False
+
+    # Special keep_original verified cases (e.g., institutional @techreport or cloud non-DOI ICLR)
+    if base_decision == "keep_original":
+        return bool(features.year)
+
+    cand0 = candidates[0]
+    if cand0.score_breakdown.get("title_score", 0.0) < 98.0:
+        return False
+    if cand0.score_breakdown.get("author_score", 0.0) < 95.0:
+        return False
+
+    if cand0.matched_authors:
+        cand_surnames, _ = extract_author_surnames(cand0.matched_authors)
+        if cand_surnames and len(features.author_surnames) != len(cand_surnames):
+            return False
+
+    if features.year is None:
+        return False
+    if cand0.matched_year is not None and features.year != cand0.matched_year:
+        return False
+
+    etype = parsed_entry.entry_type.lower()
+    pub_f = {
+        k.lower(): str(v).strip()
+        for k, v in cand0.raw_publisher_fields.items()
+        if str(v).strip()
+    }
+
+    if status == VerificationStatus.VERIFIED_PREPRINT_ONLY:
+        is_arxiv_misc = (
+            etype == "misc"
+            and bool(orig_f.get("eprint"))
+            and orig_f.get("archiveprefix", "").lower() == "arxiv"
+        )
+        is_inst_techreport = etype == "techreport" and bool(orig_f.get("institution"))
+        return is_arxiv_misc or is_inst_techreport
+
+    # VERIFIED_CANONICAL venue & pagination completeness
+    if cand0.venue_tier == "JOURNAL":
+        if etype != "article" or not orig_f.get("journal"):
+            return False
+        j_clean = orig_f["journal"].replace("{", "").replace("}", "").strip()
+        pub_j = pub_f.get("journal", "")
+        if len(j_clean.split()) < 2 and len(pub_j.split()) >= 3:
+            return False
+        if "." in j_clean and "." not in pub_j:
+            return False
+        if "volume" in pub_f:
+            if "volume" not in orig_f or orig_f["volume"] != pub_f["volume"]:
+                return False
+        if "number" in pub_f and "number" in orig_f:
+            if normalize_pages(orig_f["number"]) != normalize_pages(pub_f["number"]):
+                return False
+    elif cand0.venue_tier in {"MAIN_CONF", "WORKSHOP"}:
+        if etype != "inproceedings" or not orig_f.get("booktitle"):
+            return False
+        b_clean = orig_f["booktitle"].replace("{", "").replace("}", "").strip()
+        pub_b = pub_f.get("booktitle", "")
+        if len(b_clean.split()) < 3:
+            return False
+        if "." in b_clean and "." not in pub_b:
+            return False
+    elif etype == "book":
+        if not orig_f.get("publisher"):
+            return False
+
+    cand_has_pages = bool(pub_f.get("pages") or pub_f.get("articleno"))
+    orig_has_pages = bool(orig_f.get("pages") or orig_f.get("articleno"))
+    if cand_has_pages and not orig_has_pages:
+        return False
+    if orig_f.get("pages") and pub_f.get("pages"):
+        if not _pages_numbers_consistent(orig_f["pages"], pub_f["pages"]):
+            return False
+
+    return True
 
 
 def build_initial_audit_entries(doc: ParsedBibDocument) -> list[EntryAuditResult]:
@@ -129,11 +344,26 @@ async def verify_single_entry(
                     for w in cached.get("warnings", [])
                     if w.get("code") != WarningCode.DUPLICATE_IN_BIB.value
                 ]
-                decision = cached.get("decision", "keep_original")
-                if (
-                    decision == "accept"
-                    and cands
-                    and cands[0].canonical_bibtex.strip() == parsed_entry.raw_bibtex.strip()
+                _preserve_non_regressive_original_fields(parsed_entry, cands, status, cfg)
+                base_decision = cached.get("decision", "keep_original")
+                confidence_val = float(cached.get("confidence", 0.0))
+                core_complete = _is_original_entry_core_complete(
+                    parsed_entry,
+                    features,
+                    status,
+                    confidence_val,
+                    warnings,
+                    cands,
+                    base_decision,
+                    cfg,
+                )
+                decision = base_decision
+                if decision == "accept" and (
+                    core_complete
+                    or (
+                        cands
+                        and cands[0].canonical_bibtex.strip() == parsed_entry.raw_bibtex.strip()
+                    )
                 ):
                     decision = "keep_original"
                 return EntryAuditResult(
@@ -144,11 +374,12 @@ async def verify_single_entry(
                     original_bibtex=parsed_entry.raw_bibtex,
                     original_fields=parsed_entry.fields,
                     status=status,
-                    confidence=float(cached.get("confidence", 0.0)),
+                    confidence=confidence_val,
                     warnings=warnings,
                     selected_candidate_idx=cached.get("selected_candidate_idx"),
                     candidates=cands,
                     decision=decision,
+                    is_core_complete=core_complete,
                     search_links=search_links,
                 )
             except Exception:
@@ -181,6 +412,7 @@ async def verify_single_entry(
     arxiv_is_invalid = False
     primary_succeeded = 0
     primary_errors = 0
+    succeeded_sources: set[str] = set()
 
     for name, out in zip(task_names, raw_outputs, strict=True):
         if isinstance(out, UpstreamNetworkError):
@@ -194,6 +426,9 @@ async def verify_single_entry(
 
         if name != "s2":
             primary_succeeded += 1
+            succeeded_sources.add(name)
+        elif isinstance(out, list) and out:
+            succeeded_sources.add("s2")
 
         if name == "doi_lookup" and isinstance(out, tuple):
             cand_opt, is_404 = out
@@ -214,6 +449,8 @@ async def verify_single_entry(
         and not (primary_succeeded == 0 and primary_errors > 0)
     ):
         s2_fallback = await search_semantic_scholar(client, query_title)
+        if s2_fallback:
+            succeeded_sources.add("s2")
         discovered.extend(s2_fallback)
 
     all_sources_failed = primary_succeeded == 0 and primary_errors > 0
@@ -226,6 +463,7 @@ async def verify_single_entry(
         doi_lookup_cand=doi_lookup_cand,
         arxiv_is_invalid=arxiv_is_invalid,
         all_sources_failed=all_sources_failed,
+        succeeded_sources=succeeded_sources,
     )
 
     # 4. Route top candidates to publisher-native BibTeX adapters concurrently
@@ -244,11 +482,30 @@ async def verify_single_entry(
         )
         outcome.candidates = list(enriched)
 
+    # 5. Persist raw upstream candidates in SQLite query_cache BEFORE per-entry original field merging
+    raw_cands_for_cache = [c.model_dump() for c in outcome.candidates]
+
+    _preserve_non_regressive_original_fields(
+        parsed_entry, outcome.candidates, outcome.status, cfg
+    )
+    core_complete = _is_original_entry_core_complete(
+        parsed_entry,
+        features,
+        outcome.status,
+        outcome.confidence,
+        outcome.warnings,
+        outcome.candidates,
+        outcome.decision,
+        cfg,
+    )
+
     decision = outcome.decision
-    if (
-        decision == "accept"
-        and outcome.candidates
-        and outcome.candidates[0].canonical_bibtex.strip() == parsed_entry.raw_bibtex.strip()
+    if decision == "accept" and (
+        core_complete
+        or (
+            outcome.candidates
+            and outcome.candidates[0].canonical_bibtex.strip() == parsed_entry.raw_bibtex.strip()
+        )
     ):
         decision = "keep_original"
 
@@ -265,10 +522,11 @@ async def verify_single_entry(
         selected_candidate_idx=outcome.selected_candidate_idx,
         candidates=outcome.candidates,
         decision=decision,
+        is_core_complete=core_complete,
         search_links=search_links,
     )
 
-    # 5. Persist in SQLite query_cache (never cache transient network ERRORs)
+    # Never cache transient network ERRORs
     if cache is not None and outcome.status != VerificationStatus.ERROR:
         cache_payload = {
             "status": result.status.value,
@@ -279,7 +537,7 @@ async def verify_single_entry(
                 if w.code != WarningCode.DUPLICATE_IN_BIB
             ],
             "selected_candidate_idx": result.selected_candidate_idx,
-            "candidates": [c.model_dump() for c in result.candidates],
+            "candidates": raw_cands_for_cache,
             "decision": outcome.decision,
         }
         cache.set_query_result(cache_key, cache_payload)

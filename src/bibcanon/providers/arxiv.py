@@ -17,6 +17,42 @@ from bibcanon.models import CandidateRecord
 from bibcanon.providers.base import RateLimitedHttpClient
 
 _ATOM_NS = {"atom": "http://www.w3.org/2005/Atom", "arxiv": "http://arxiv.org/schemas/atom"}
+_COMMENT_ACCEPTED_RE = re.compile(
+    r"(?<!not\s)(?<!never\s)\b(?:"
+    r"accepted|published|to\s+appear|appeared|presented|camera[\s\-]+ready"
+    r")\b([^.;\n]{1,100})",
+    re.IGNORECASE,
+)
+_COMMENT_REJECT_RE = re.compile(
+    r"\b(?:submitted|under\s+review|in\s+submission|withdrawn|rejected)\b",
+    re.IGNORECASE,
+)
+_COMMENT_YEAR_RE = re.compile(r"\b((?:19|20)\d{2})\b")
+
+
+def _extract_venue_from_arxiv_comment(comment: str) -> tuple[str, int | None] | None:
+    """Extract an explicitly accepted/published venue and optional year from <arxiv:comment>."""
+    if not comment:
+        return None
+    flat = re.sub(r"\s+", " ", comment).strip()
+    for m in _COMMENT_ACCEPTED_RE.finditer(flat):
+        clause = m.group(0).strip()
+        if _COMMENT_REJECT_RE.search(clause):
+            continue
+        if not (is_workshop_venue(clause) or match_venue_entry(clause) is not None):
+            continue
+        yr_m = _COMMENT_YEAR_RE.search(clause)
+        yr = int(yr_m.group(1)) if yr_m else None
+        # Clean leading verb boilerplate to obtain a concise venue string
+        tail = re.sub(
+            r"^(?:accepted|published|to\s+appear|appeared|presented|camera[\s\-]+ready)"
+            r"(?:\s+as\s+(?:a|an)\s+[\w\-]+\s+paper)?\s*(?:at|in|to|for|by|:)?\s*",
+            "",
+            clause,
+            flags=re.IGNORECASE,
+        ).strip(" ,:-")
+        return (tail or clause), yr
+    return None
 
 
 def _parse_arxiv_atom_feed(xml_text: str) -> list[CandidateRecord]:
@@ -60,7 +96,13 @@ def _parse_arxiv_atom_feed(xml_text: str) -> list[CandidateRecord]:
         journal_ref = (
             entry.findtext("arxiv:journal_ref", default="", namespaces=_ATOM_NS) or ""
         ).strip()
+        comment_text = (
+            entry.findtext("arxiv:comment", default="", namespaces=_ATOM_NS) or ""
+        ).strip()
         pub_doi = extract_doi_from_text(arxiv_doi_raw)
+        comment_venue_info = (
+            _extract_venue_from_arxiv_comment(comment_text) if not journal_ref else None
+        )
 
         abs_url = f"https://arxiv.org/abs/{arxiv_id}"
         preprint_fields: dict[str, str] = {
@@ -94,25 +136,33 @@ def _parse_arxiv_atom_feed(xml_text: str) -> list[CandidateRecord]:
             )
         )
 
-        # If arXiv entry explicitly carries a formal published DOI or journal_ref, also emit a clue candidate
-        if pub_doi or journal_ref:
+        # If arXiv entry explicitly carries a formal published DOI, journal_ref, or accepted comment, emit a formal candidate
+        effective_venue = journal_ref or (comment_venue_info[0] if comment_venue_info else "")
+        effective_year = (
+            comment_venue_info[1]
+            if (comment_venue_info and comment_venue_info[1] is not None)
+            else year
+        )
+        if pub_doi or effective_venue:
             tier = "MAIN_CONF"
-            if journal_ref:
-                if is_workshop_venue(journal_ref):
+            if effective_venue:
+                if is_workshop_venue(effective_venue):
                     tier = "WORKSHOP"
                 else:
-                    mv = match_venue_entry(journal_ref)
+                    mv = match_venue_entry(effective_venue)
                     if mv:
                         tier = mv.tier
             records.append(
                 CandidateRecord(
                     source_discovery="arxiv",
                     venue_tier=tier,
-                    canonical_venue_id=get_canonical_venue_id(journal_ref) if journal_ref else None,
+                    canonical_venue_id=(
+                        get_canonical_venue_id(effective_venue) if effective_venue else None
+                    ),
                     matched_title=title,
                     matched_authors=authors,
-                    matched_year=year,
-                    matched_venue=journal_ref or None,
+                    matched_year=effective_year,
+                    matched_venue=effective_venue or None,
                     doi=pub_doi,
                     arxiv_id=arxiv_id,
                     url=f"https://doi.org/{pub_doi}" if pub_doi else abs_url,
@@ -185,6 +235,11 @@ async def fetch_arxiv_official_bibtex(
         _, _, raw_fields = parse_single_bibtex_block(resp.text)
         cleaned = sanitize_publisher_fields(raw_fields, noise_blacklist=noise_blacklist)
         if cleaned.get("title"):
+            # Preserve v1 initial release year when arxiv.org/bibtex drifted to a later revision year (e.g. 1312.6114 v11 -> 2022)
+            fb_year = str((fallback_fields or {}).get("year") or "").strip()
+            bib_year = str(cleaned.get("year") or "").strip()
+            if fb_year.isdigit() and bib_year.isdigit() and int(bib_year) > int(fb_year):
+                cleaned["year"] = fb_year
             cleaned.setdefault("eprint", clean_id)
             cleaned.setdefault("archivePrefix", "arXiv")
             cleaned.setdefault("url", f"https://arxiv.org/abs/{clean_id}")
