@@ -334,6 +334,42 @@ def test_springer_lncs_multi_container_and_repository_preprint_tiers() -> None:
     assert out_mdn_outage.status == VerificationStatus.ERROR
     assert not any(w.code == WarningCode.AUTHOR_MISMATCH for w in out_mdn_outage.warnings)
 
+    # 6. Identical-title 1-page Erratum (vol 73, p. 95-95) must lose tiebreak to real paper (vol 72, p. 295-307)
+    bib_plam = """@article{plamondon1995kinematic,
+      author  = {Plamondon, R\\'{e}jean},
+      title   = {A Kinematic Theory of Rapid Human Movements. {Part I}. Movement Representation and Generation},
+      journal = {Biological Cybernetics},
+      volume  = {72},
+      number  = {4},
+      pages   = {295--307},
+      year    = {1995}
+    }"""
+    erratum_cand = CandidateRecord(
+        source_discovery="crossref",
+        venue_tier="JOURNAL",
+        matched_title="A kinematic theory of rapid human movements: Part I. Movement representation and generation",
+        matched_authors=["Réjean Plamondon"],
+        matched_year=1995,
+        matched_venue="Biological Cybernetics",
+        doi="10.1007/bf00199059",
+        crossref_extra={"volume": "73", "issue": "1", "page": "95-95"},
+    )
+    article_cand = CandidateRecord(
+        source_discovery="crossref",
+        venue_tier="JOURNAL",
+        matched_title="A kinematic theory of rapid human movements: Part I. Movement representation and generation",
+        matched_authors=["Réjean Plamondon"],
+        matched_year=1995,
+        matched_venue="Biological Cybernetics",
+        doi="10.1007/bf00202785",
+        crossref_extra={"volume": "72", "issue": "4", "page": "295-307"},
+    )
+    out_plam = elect_and_classify(
+        extract_entry_features(parse_bib_content(bib_plam).entries[0]),
+        [erratum_cand, article_cand],
+    )
+    assert out_plam.candidates[0].doi == "10.1007/bf00202785"
+
 
 def test_unicode_and_latex_accent_title_protection_and_techreport() -> None:
     # Unicode accented CamelCase word must wrap whole word, never split at 'é'

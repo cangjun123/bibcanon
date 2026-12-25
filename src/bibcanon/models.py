@@ -141,6 +141,8 @@ class ExtractedEntryFeatures(BaseModel):
     year: int | None = None
     raw_venue: str | None = None
     canonical_venue_id: str | None = None
+    raw_volume: str | None = None
+    raw_pages: str | None = None
     doi: str | None = None
     arxiv_id: str | None = None
     is_preprint: bool = False

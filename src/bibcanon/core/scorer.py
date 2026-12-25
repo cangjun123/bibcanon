@@ -250,8 +250,15 @@ def _are_same_edition(a: CandidateRecord, b: CandidateRecord) -> bool:
     """Return True if two CandidateRecords represent the same venue edition of the same paper."""
     if a.venue_tier != b.venue_tier:
         return False
-    if a.doi and b.doi and a.doi.lower() == b.doi.lower():
-        return True
+    if a.doi and b.doi:
+        if a.doi.lower() == b.doi.lower():
+            return True
+        vol_a = str(a.crossref_extra.get("volume") or "").strip()
+        vol_b = str(b.crossref_extra.get("volume") or "").strip()
+        page_a = str(a.crossref_extra.get("page") or a.crossref_extra.get("pages") or "").strip()
+        page_b = str(b.crossref_extra.get("page") or b.crossref_extra.get("pages") or "").strip()
+        if (vol_a and vol_b and vol_a != vol_b) or (page_a and page_b and page_a != page_b):
+            return False
     norm_a = normalize_title(a.matched_title)
     norm_b = normalize_title(b.matched_title)
     if a.venue_tier == "PREPRINT":
@@ -366,7 +373,30 @@ def _fuzzy_unlisted_venue_match(
     return False
 
 
-def _branch2_sort_key(cand: CandidateRecord) -> tuple[int, int, int, int, float]:
+def _venue_match_sort_key(
+    orig: ExtractedEntryFeatures, cand: CandidateRecord
+) -> tuple[float, int, int, int]:
+    """Sort key breaking identical-title score ties (e.g. real article vs 1-page erratum)."""
+    cand_vol = str(cand.crossref_extra.get("volume") or "").strip()
+    vol_match = 1 if (orig.raw_volume and cand_vol and cand_vol == orig.raw_volume) else 0
+
+    o_nums = re.findall(r"\d+", orig.raw_pages or "")
+    c_nums = re.findall(
+        r"\d+",
+        str(cand.crossref_extra.get("page") or cand.crossref_extra.get("pages") or ""),
+    )
+    page_match = (
+        1 if (len(o_nums) >= 2 and len(c_nums) >= 2 and o_nums[:2] == c_nums[:2]) else 0
+    )
+    not_single_page = (
+        0
+        if (len(c_nums) >= 2 and c_nums[0] == c_nums[1])
+        else 1
+    )
+    return (cand.score, page_match, vol_match, not_single_page)
+
+
+def _branch2_sort_key(cand: CandidateRecord) -> tuple[int, int, int, int, float, int]:
     """Ranking key for preprint auto-upgrade:
     JOURNAL / MAIN_CONF (preferring title_score >= 95; JOURNAL > MAIN_CONF on tie) > WORKSHOP > PREPRINT.
     """
@@ -384,7 +414,12 @@ def _branch2_sort_key(cand: CandidateRecord) -> tuple[int, int, int, int, float]
         else 0
     )
     high_conf = 1 if cand.score >= 88.0 else 0
-    return (high_conf, high_title_formal, is_formal_main, tier_rank, cand.score)
+    c_nums = re.findall(
+        r"\d+",
+        str(cand.crossref_extra.get("page") or cand.crossref_extra.get("pages") or ""),
+    )
+    not_single_page = 0 if (len(c_nums) >= 2 and c_nums[0] == c_nums[1]) else 1
+    return (high_conf, high_title_formal, is_formal_main, tier_rank, cand.score, not_single_page)
 
 
 def _is_non_crossref_venue(canonical_venue_id: str | None, year: int | None) -> bool:
@@ -635,7 +670,9 @@ def elect_and_classify(
 
             if venue_matches:
                 # Case 1.1: Respect original venue intent as candidates[0]
-                venue_matches.sort(key=lambda c: c.score, reverse=True)
+                venue_matches.sort(
+                    key=lambda c: _venue_match_sort_key(orig, c), reverse=True
+                )
                 winner = venue_matches[0]
                 rest = [c for c in valid_cands if c is not winner]
 

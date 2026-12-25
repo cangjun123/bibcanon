@@ -353,6 +353,8 @@ def extract_entry_features(entry: ParsedBibEntry) -> ExtractedEntryFeatures:
         year=year,
         raw_venue=raw_venue,
         canonical_venue_id=canonical_venue_id,
+        raw_volume=fields.get("volume", "").strip() or None,
+        raw_pages=fields.get("pages", "").strip() or None,
         doi=doi,
         arxiv_id=arxiv_id,
         is_preprint=is_preprint,
