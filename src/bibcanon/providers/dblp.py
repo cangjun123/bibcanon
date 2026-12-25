@@ -167,11 +167,14 @@ async def search_dblp(
         params={"q": clean_t, "h": max_hits, "format": "json"},
     )
     if resp.status_code != 200:
+        if resp.status_code in {202, 403}:
+            client.trip_circuit("https://dblp.org", duration_sec=120.0)
         raise UpstreamNetworkError(f"DBLP search returned non-200 HTTP {resp.status_code}")
 
     try:
         data = resp.json()
     except Exception as exc:
+        client.trip_circuit("https://dblp.org", duration_sec=120.0)
         raise UpstreamNetworkError("DBLP search returned non-JSON payload") from exc
 
     hits_node = data.get("result", {}).get("hits", {}).get("hit", [])

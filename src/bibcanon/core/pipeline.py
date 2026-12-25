@@ -196,7 +196,10 @@ def _is_original_entry_core_complete(
         return bool(features.year)
 
     cand0 = candidates[0]
-    if cand0.score_breakdown.get("title_score", 0.0) < 98.0:
+    t_score = cand0.score_breakdown.get("title_score", 0.0)
+    compact_orig_t = features.normalized_title.replace(" ", "")
+    compact_cand_t = normalize_title(cand0.matched_title).replace(" ", "")
+    if t_score < 97.5 and not (t_score >= 95.0 and compact_orig_t == compact_cand_t):
         return False
     if cand0.score_breakdown.get("author_score", 0.0) < 95.0:
         return False
@@ -385,26 +388,22 @@ async def verify_single_entry(
             except Exception:
                 pass
 
-    # 2. Multi-source concurrent discovery
+    # 2. Staged multi-source concurrent discovery
+    # Stage 2A queries fast/unlimited primary sources (Crossref + DBLP + explicit DOI/arXiv IDs).
     query_title = features.raw_title
-    tasks: dict[str, Awaitable[object]] = {}
+    stage_a_tasks: dict[str, Awaitable[object]] = {}
     if query_title.strip():
-        tasks["dblp"] = search_dblp(client, query_title)
-        tasks["crossref"] = search_crossref(
+        stage_a_tasks["dblp"] = search_dblp(client, query_title)
+        stage_a_tasks["crossref"] = search_crossref(
             client, query_title, features.first_author_surname
         )
-        tasks["openalex"] = search_openalex(client, query_title)
-        tasks["arxiv_search"] = search_arxiv_by_title(client, query_title)
         if cfg.semantic_scholar_api_key.strip():
-            tasks["s2"] = search_semantic_scholar(client, query_title)
+            stage_a_tasks["s2"] = search_semantic_scholar(client, query_title)
 
     if features.doi:
-        tasks["doi_lookup"] = lookup_crossref_doi(client, features.doi)
+        stage_a_tasks["doi_lookup"] = lookup_crossref_doi(client, features.doi)
     if features.arxiv_id:
-        tasks["arxiv_id"] = lookup_arxiv_by_id(client, features.arxiv_id)
-
-    task_names = list(tasks.keys())
-    raw_outputs = await asyncio.gather(*tasks.values(), return_exceptions=True)
+        stage_a_tasks["arxiv_id"] = lookup_arxiv_by_id(client, features.arxiv_id)
 
     discovered: list[CandidateRecord] = []
     doi_lookup_cand: CandidateRecord | None = None
@@ -414,36 +413,75 @@ async def verify_single_entry(
     primary_errors = 0
     succeeded_sources: set[str] = set()
 
-    for name, out in zip(task_names, raw_outputs, strict=True):
-        if isinstance(out, UpstreamNetworkError):
-            if name != "s2":
-                primary_errors += 1
-            continue
-        if isinstance(out, Exception):
-            if name != "s2":
-                primary_errors += 1
-            continue
+    def _collect_stage_results(names: list[str], outputs: list[object]) -> None:
+        nonlocal doi_lookup_cand, doi_is_404, arxiv_is_invalid, primary_succeeded, primary_errors
+        for name, out in zip(names, outputs, strict=True):
+            if isinstance(out, (UpstreamNetworkError, Exception)):
+                if name != "s2":
+                    primary_errors += 1
+                continue
 
-        if name != "s2":
-            primary_succeeded += 1
-            succeeded_sources.add(name)
-        elif isinstance(out, list) and out:
-            succeeded_sources.add("s2")
+            if name != "s2":
+                primary_succeeded += 1
+                succeeded_sources.add(name)
+            elif isinstance(out, list) and out:
+                succeeded_sources.add("s2")
 
-        if name == "doi_lookup" and isinstance(out, tuple):
-            cand_opt, is_404 = out
-            doi_lookup_cand = cand_opt
-            doi_is_404 = bool(is_404)
-        elif name == "arxiv_id" and isinstance(out, tuple):
-            ax_list, is_bad = out
-            discovered.extend(ax_list)
-            arxiv_is_invalid = bool(is_bad)
-        elif isinstance(out, list):
-            discovered.extend(out)
+            if name == "doi_lookup" and isinstance(out, tuple):
+                cand_opt, is_404 = out
+                doi_lookup_cand = cand_opt
+                doi_is_404 = bool(is_404)
+            elif name == "arxiv_id" and isinstance(out, tuple):
+                ax_list, is_bad = out
+                discovered.extend(ax_list)
+                arxiv_is_invalid = bool(is_bad)
+            elif isinstance(out, list):
+                discovered.extend(out)
+
+    if stage_a_tasks:
+        a_names = list(stage_a_tasks.keys())
+        a_outputs = await asyncio.gather(*stage_a_tasks.values(), return_exceptions=True)
+        _collect_stage_results(a_names, list(a_outputs))
+
+    # Check if Stage 2A already conclusively verified a non-preprint formal entry (>= 92 score, 0 warnings)
+    need_stage_b = True
+    if (
+        query_title.strip()
+        and not features.is_preprint
+        and (discovered or doi_lookup_cand is not None)
+    ):
+        prelim = elect_and_classify(
+            features,
+            [c.model_copy(deep=True) for c in discovered],
+            doi_is_404=doi_is_404,
+            doi_lookup_cand=(
+                doi_lookup_cand.model_copy(deep=True) if doi_lookup_cand is not None else None
+            ),
+            arxiv_is_invalid=arxiv_is_invalid,
+            all_sources_failed=False,
+        )
+        if (
+            prelim.status == VerificationStatus.VERIFIED_CANONICAL
+            and prelim.confidence >= 92.0
+            and not any(w.severity in {"error", "warning"} for w in prelim.warnings)
+        ):
+            need_stage_b = False
+
+    # Stage 2B queries OpenAlex & arXiv title search only when Stage 2A didn't conclusively verify
+    if need_stage_b and query_title.strip():
+        stage_b_tasks: dict[str, Awaitable[object]] = {
+            "openalex": search_openalex(client, query_title),
+        }
+        if not features.arxiv_id:
+            stage_b_tasks["arxiv_search"] = search_arxiv_by_title(client, query_title)
+        b_names = list(stage_b_tasks.keys())
+        b_outputs = await asyncio.gather(*stage_b_tasks.values(), return_exceptions=True)
+        _collect_stage_results(b_names, list(b_outputs))
 
     # Low-priority S2 fallback when no API key is configured and primary sources found no formal record
     if (
-        not cfg.semantic_scholar_api_key.strip()
+        need_stage_b
+        and not cfg.semantic_scholar_api_key.strip()
         and query_title.strip()
         and not any(c.venue_tier != "PREPRINT" for c in discovered)
         and not (primary_succeeded == 0 and primary_errors > 0)
@@ -464,11 +502,16 @@ async def verify_single_entry(
         arxiv_is_invalid=arxiv_is_invalid,
         all_sources_failed=all_sources_failed,
         succeeded_sources=succeeded_sources,
+        has_upstream_errors=(primary_errors > 0),
     )
 
-    # 4. Route top candidates to publisher-native BibTeX adapters concurrently
+    # 4. Route top candidate (plus optional journal extension) to publisher-native BibTeX adapters
     if outcome.candidates:
-        enriched = await asyncio.gather(
+        has_j_ext = any(
+            w.code == WarningCode.JOURNAL_EXTENSION_AVAILABLE for w in outcome.warnings
+        )
+        enrich_limit = 2 if (has_j_ext and len(outcome.candidates) >= 2) else 1
+        head_enriched = await asyncio.gather(
             *(
                 enrich_candidate_with_publisher_bibtex(
                     client,
@@ -477,10 +520,14 @@ async def verify_single_entry(
                     cache=cache,
                     config=cfg,
                 )
-                for cand in outcome.candidates
+                for cand in outcome.candidates[:enrich_limit]
             )
         )
-        outcome.candidates = list(enriched)
+        tail_rendered = [
+            render_candidate_variants(cand, cite_key=parsed_entry.cite_key, config=cfg)
+            for cand in outcome.candidates[enrich_limit:]
+        ]
+        outcome.candidates = [*head_enriched, *tail_rendered]
 
     # 5. Persist raw upstream candidates in SQLite query_cache BEFORE per-entry original field merging
     raw_cands_for_cache = [c.model_dump() for c in outcome.candidates]

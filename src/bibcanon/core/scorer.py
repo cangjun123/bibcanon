@@ -387,6 +387,17 @@ def _branch2_sort_key(cand: CandidateRecord) -> tuple[int, int, int, int, float]
     return (high_conf, high_title_formal, is_formal_main, tier_rank, cand.score)
 
 
+def _is_non_crossref_venue(canonical_venue_id: str | None, year: int | None) -> bool:
+    """Return True if a venue does not register Crossref DOIs (or pre-2022 NeurIPS)."""
+    if not canonical_venue_id:
+        return False
+    if canonical_venue_id in _NON_CROSSREF_VENUES:
+        return True
+    if canonical_venue_id == "NeurIPS" and (year is None or year <= 2022):
+        return True
+    return False
+
+
 def elect_and_classify(
     orig: ExtractedEntryFeatures,
     raw_candidates: list[CandidateRecord],
@@ -396,6 +407,7 @@ def elect_and_classify(
     arxiv_is_invalid: bool = False,
     all_sources_failed: bool = False,
     succeeded_sources: set[str] | None = None,
+    has_upstream_errors: bool = False,
 ) -> ElectionOutcome:
     """Score candidates, enforce hard anti-hallucination guardrails, and run two-branch election."""
     if all_sources_failed and not raw_candidates and doi_lookup_cand is None:
@@ -461,8 +473,13 @@ def elect_and_classify(
         )
 
     # Hard Guardrail Rule A: Author mismatch on high-similarity title (张冠李戴熔断)
+    # Short titles (<= 4 words) require >= 95% exact ratio so "Graph Mixture Density Networks"
+    # is never mistaken for the same paper as "Mixture Density Networks".
+    rule_a_title_min = 95.0 if orig.title_word_count <= 4 else 90.0
     high_title_cands = [
-        c for c in merged if c.score_breakdown.get("title_score", 0.0) >= 88.0
+        c
+        for c in merged
+        if c.score_breakdown.get("title_score", 0.0) >= rule_a_title_min
     ]
     if high_title_cands and orig.author_surnames:
         best_author_among_high_title = max(
@@ -509,6 +526,23 @@ def elect_and_classify(
     ]
 
     if not valid_cands:
+        # Golden Invariant #4: Never misclassify partial upstream outages/rate-limits as hallucinations
+        if has_upstream_errors and succeeded_sources is not None:
+            no_formal_index = not (
+                {"dblp", "crossref", "openalex", "s2", "doi_lookup"} & succeeded_sources
+            )
+            no_non_doi_index = not ({"dblp", "openalex", "s2"} & succeeded_sources) and (
+                _is_non_crossref_venue(orig.canonical_venue_id, orig.year)
+                or orig.entry_type in {"techreport", "phdthesis", "mastersthesis"}
+                or orig.is_preprint
+            )
+            if no_formal_index or no_non_doi_index:
+                return ElectionOutcome(
+                    status=VerificationStatus.ERROR,
+                    confidence=0.0,
+                    decision="keep_original",
+                )
+
         best_score = max((c.score for c in merged), default=0.0)
         fallback_cands = [c for c in merged if c.score >= 45.0][:3]
         return ElectionOutcome(
@@ -533,19 +567,23 @@ def elect_and_classify(
         if not formal_cands:
             ordered = sorted(valid_cands, key=lambda c: c.score, reverse=True)
             top_pre = ordered[0]
-            # Avoid false accusations on historical non-DOI venues (e.g., pre-2020 ICLR)
-            # when DBLP/S2 could not be reached from the current host (e.g., cloud IP block)
-            # and arXiv/OpenAlex confirms the exact paper, authors, and publication timeline.
+            no_formal_index_succeeded = (
+                succeeded_sources is not None
+                and has_upstream_errors
+                and not ({"dblp", "crossref", "openalex", "s2", "doi_lookup"} & succeeded_sources)
+            )
             unindexed_non_doi_venue = (
                 succeeded_sources is not None
                 and "dblp" not in succeeded_sources
                 and "s2" not in succeeded_sources
-                and orig.canonical_venue_id in _NON_CROSSREF_VENUES
+                and _is_non_crossref_venue(orig.canonical_venue_id, orig.year)
                 and (
                     "openalex" not in succeeded_sources
                     or (orig.year is not None and orig.year <= 2019)
                 )
-                and top_pre.score >= 88.0
+            )
+            preprint_confirms_identity = (
+                top_pre.score >= 88.0
                 and top_pre.score_breakdown.get("title_score", 0.0) >= 92.0
                 and top_pre.score_breakdown.get("author_score", 0.0) >= 85.0
                 and (
@@ -554,7 +592,7 @@ def elect_and_classify(
                     or -1 <= (orig.year - top_pre.matched_year) <= 2
                 )
             )
-            if unindexed_non_doi_venue:
+            if (no_formal_index_succeeded or unindexed_non_doi_venue) and preprint_confirms_identity:
                 status = VerificationStatus.VERIFIED_CANONICAL
                 force_keep_original = True
             else:

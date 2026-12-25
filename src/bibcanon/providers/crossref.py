@@ -112,6 +112,13 @@ def parse_crossref_item(item: dict[str, Any]) -> CandidateRecord | None:
     raw_title = str(titles[0]).strip() if isinstance(titles, list) and titles else ""
     if not raw_title:
         return None
+    subtitles = item.get("subtitle") or []
+    raw_subtitle = (
+        str(subtitles[0]).strip() if isinstance(subtitles, list) and subtitles else ""
+    )
+    if raw_subtitle and raw_subtitle.lower() not in raw_title.lower():
+        sep = " " if raw_title.endswith((":", "?", "!")) else ": "
+        raw_title = f"{raw_title}{sep}{raw_subtitle}"
     title = clean_display_title(raw_title)
 
     authors: list[str] = []

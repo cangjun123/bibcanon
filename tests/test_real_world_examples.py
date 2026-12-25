@@ -290,6 +290,50 @@ def test_springer_lncs_multi_container_and_repository_preprint_tiers() -> None:
     )
     assert zenodo_cand.venue_tier == "PREPRINT"
 
+    # 4. Crossref split `title` + `subtitle` (common on ACM TOG / DAS records)
+    sketchy_cr = parse_crossref_item(
+        {
+            "title": ["The sketchy database"],
+            "subtitle": ["learning to retrieve badly drawn bunnies"],
+            "author": [{"given": "Patsorn", "family": "Sangkloy"}, {"given": "James", "family": "Hays"}],
+            "container-title": ["ACM Transactions on Graphics"],
+            "published-print": {"date-parts": [[2016]]},
+            "DOI": "10.1145/2897824.2925954",
+            "type": "journal-article",
+        }
+    )
+    assert sketchy_cr is not None
+    assert (
+        sketchy_cr.matched_title
+        == "The sketchy database: learning to retrieve badly drawn bunnies"
+    )
+
+    # 5. Short-title (<= 4 words) must NOT falsely trigger Rule A AUTHOR_MISMATCH on superset title
+    # AND partial upstream failure (DBLP + OpenAlex down on @techreport) must map to ERROR, not hallucination
+    bib_mdn = """@techreport{bishop1994mdn,
+      author = {Bishop, Christopher M.},
+      title = {Mixture Density Networks},
+      institution = {Aston University},
+      number = {NCRG/94/004},
+      year = {1994}
+    }"""
+    unrelated_graph_mdn = CandidateRecord(
+        source_discovery="arxiv",
+        venue_tier="PREPRINT",
+        matched_title="Graph Mixture Density Networks",
+        matched_authors=["Federico Errica", "Davide Bacciu"],
+        matched_year=2020,
+        arxiv_id="2012.03085",
+    )
+    out_mdn_outage = elect_and_classify(
+        extract_entry_features(parse_bib_content(bib_mdn).entries[0]),
+        [unrelated_graph_mdn],
+        succeeded_sources={"crossref", "arxiv_search"},
+        has_upstream_errors=True,
+    )
+    assert out_mdn_outage.status == VerificationStatus.ERROR
+    assert not any(w.code == WarningCode.AUTHOR_MISMATCH for w in out_mdn_outage.warnings)
+
 
 def test_unicode_and_latex_accent_title_protection_and_techreport() -> None:
     # Unicode accented CamelCase word must wrap whole word, never split at 'é'

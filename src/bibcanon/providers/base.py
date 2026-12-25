@@ -79,16 +79,15 @@ def _detect_effective_proxy(config: AppConfig, allow_system_fallback: bool) -> s
 
 
 def _build_domain_policies(config: AppConfig) -> dict[str, DomainPolicy]:
-    openalex_rps = 15.0 if config.openalex_api_key.strip() else 5.0
+    openalex_rps = 15.0 if config.openalex_api_key.strip() else 4.0
     return {
         "dblp.org": DomainPolicy(max_concurrency=2, min_interval_sec=0.5),
-        "api.crossref.org": DomainPolicy(max_concurrency=3, min_interval_sec=0.2),
-        "doi.org": DomainPolicy(max_concurrency=3, min_interval_sec=0.2),
-        "dx.doi.org": DomainPolicy(max_concurrency=3, min_interval_sec=0.2),
+        # Crossref REST API and doi.org BibTeX negotiation share the same upstream backend pool
+        "crossref_pool": DomainPolicy(max_concurrency=2, min_interval_sec=0.25),
         "api.openalex.org": DomainPolicy(
-            max_concurrency=4, min_interval_sec=1.0 / openalex_rps
+            max_concurrency=3, min_interval_sec=1.0 / openalex_rps
         ),
-        "export.arxiv.org": DomainPolicy(max_concurrency=1, min_interval_sec=1.0),
+        "export.arxiv.org": DomainPolicy(max_concurrency=1, min_interval_sec=1.5),
         "arxiv.org": DomainPolicy(max_concurrency=1, min_interval_sec=1.0),
         "openaccess.thecvf.com": DomainPolicy(max_concurrency=3, min_interval_sec=1.0 / 3.0),
         "proceedings.mlr.press": DomainPolicy(max_concurrency=3, min_interval_sec=0.25),
@@ -100,7 +99,7 @@ def _build_domain_policies(config: AppConfig) -> dict[str, DomainPolicy]:
         "proceedings.neurips.cc": DomainPolicy(max_concurrency=2, min_interval_sec=1.0 / 3.0),
         "aclanthology.org": DomainPolicy(max_concurrency=3, min_interval_sec=0.25),
         "api.semanticscholar.org": DomainPolicy(
-            max_concurrency=1, min_interval_sec=1.0, no_retry_on_429=True
+            max_concurrency=1, min_interval_sec=1.2, no_retry_on_429=True
         ),
     }
 
@@ -111,7 +110,7 @@ class RateLimitedHttpClient:
     def __init__(
         self,
         config: AppConfig | None = None,
-        timeout_sec: float = 15.0,
+        timeout_sec: float = 25.0,
         max_retries: int = 2,
         backoff_base: float = 1.0,
         enable_rate_sleep: bool = True,
@@ -128,6 +127,7 @@ class RateLimitedHttpClient:
         self._policies = _build_domain_policies(self.config)
         self._default_policy = DomainPolicy(max_concurrency=3, min_interval_sec=0.2)
         self._limiters: dict[str, _DomainLimiter] = {}
+        self._circuit_open_until: dict[str, float] = {}
 
         proxy = _detect_effective_proxy(self.config, allow_system_fallback=enable_rate_sleep)
         self._client = httpx.AsyncClient(
@@ -138,18 +138,33 @@ class RateLimitedHttpClient:
             headers={"User-Agent": self.user_agent},
         )
 
-    def _get_limiter(self, url: str) -> _DomainLimiter:
+    @staticmethod
+    def _limiter_key(url: str) -> str:
         host = (urlparse(url).hostname or "").lower()
-        if host not in self._limiters:
-            policy = self._policies.get(host, self._default_policy)
+        if host in {"api.crossref.org", "doi.org", "dx.doi.org"}:
+            return "crossref_pool"
+        return host
+
+    def trip_circuit(self, url: str, duration_sec: float = 60.0) -> None:
+        """Temporarily short-circuit an unavailable/quota-exhausted host for this batch."""
+        if not self.enable_rate_sleep:
+            return
+        host = (urlparse(url).hostname or "").lower()
+        if host:
+            self._circuit_open_until[host] = time.monotonic() + duration_sec
+
+    def _get_limiter(self, url: str) -> _DomainLimiter:
+        key = self._limiter_key(url)
+        if key not in self._limiters:
+            policy = self._policies.get(key, self._default_policy)
             if not self.enable_rate_sleep:
                 policy = DomainPolicy(
                     max_concurrency=policy.max_concurrency,
                     min_interval_sec=0.0,
                     no_retry_on_429=policy.no_retry_on_429,
                 )
-            self._limiters[host] = _DomainLimiter(policy)
-        return self._limiters[host]
+            self._limiters[key] = _DomainLimiter(policy)
+        return self._limiters[key]
 
     async def get(
         self,
@@ -160,6 +175,12 @@ class RateLimitedHttpClient:
         allow_404: bool = False,
     ) -> httpx.Response:
         """Perform a rate-limited GET request with exponential backoff on transient errors."""
+        host = (urlparse(url).hostname or "").lower()
+        if self.enable_rate_sleep and host in self._circuit_open_until:
+            if time.monotonic() < self._circuit_open_until[host]:
+                raise UpstreamNetworkError(f"Circuit open for unavailable host {host}")
+            del self._circuit_open_until[host]
+
         limiter = self._get_limiter(url)
         last_exc: Exception | None = None
 
@@ -181,8 +202,15 @@ class RateLimitedHttpClient:
                 return resp
 
             if resp.status_code in {429, 500, 502, 503, 504}:
-                if resp.status_code == 429 and limiter.policy.no_retry_on_429:
-                    raise UpstreamNetworkError(f"Rate limited (429) by {url}")
+                if resp.status_code == 429:
+                    # Fast-fail without retry sleep if daily quota is exhausted or host opts out
+                    rem = resp.headers.get("x-ratelimit-remaining", "").strip()
+                    if rem == "0":
+                        self.trip_circuit(url, duration_sec=120.0)
+                        raise UpstreamNetworkError(f"Daily quota exhausted (429) on {url}")
+                    if limiter.policy.no_retry_on_429:
+                        self.trip_circuit(url, duration_sec=30.0)
+                        raise UpstreamNetworkError(f"Rate limited (429) by {url}")
                 if attempt < self.max_retries:
                     wait_sec = self.backoff_base * (2**attempt)
                     retry_after = resp.headers.get("Retry-After")
